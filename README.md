@@ -1,0 +1,16 @@
+
+### 1. 📒 Immutable Double-Entry Ledger Architecture for Accurate Balance Tracking
+
+Rather than storing a mutable `balance` field on an account (which creates race conditions and audit gaps), this system implements a **double-entry ledger** — every money movement creates two atomic records: a `DEBIT` on the sender's account and a `CREDIT` on the receiver's. Account balances are never stored; they're always **derived on-demand** via a MongoDB aggregation pipeline that sums all CREDIT entries and subtracts all DEBIT entries for a given account. The `LedgerModel` enforces immutability at the schema level — Mongoose pre-hooks for `updateOne`, `deleteOne`, `findOneAndUpdate`, `deleteMany`, and five other operations all throw hard errors, making the ledger a permanent, tamper-proof audit trail of every financial event.
+
+### 2. 🔄 10-Step ACID-Compliant Transfer Flow with Idempotency Key Protection
+
+The `createTransaction` controller follows a documented 10-step transfer protocol executed inside a **MongoDB multi-document session** (`startSession` → `startTransaction` → `commitTransaction`). If any step fails, the entire session rolls back — no partial debit without credit. On top of transactional safety, every transfer requires a client-supplied **idempotency key** (unique-indexed on the `Transaction` model) — if a duplicate key arrives, the API responds based on the existing transaction's status (`COMPLETED` → 200, `PENDING` → processing message, `FAILED`/`REVERSED` → retry prompt) instead of creating a duplicate charge. This pattern directly mirrors how production fintech APIs (Stripe, Razorpay) prevent double-spending from network retries.
+
+### 3. 🔐 Token Blacklist-Based Logout with Auto-Expiring MongoDB TTL Index
+
+Most JWT implementations leave tokens valid until expiry even after logout — a known security gap. This project solves it with a **token blacklist collection** backed by a MongoDB TTL index (`expireAfterSeconds: 259200` — 3 days, matching the JWT lifespan). On logout, the token is persisted to `tokenBlackList`; on every subsequent authenticated request, the middleware queries this collection before trusting the token. The TTL index ensures expired tokens are automatically purged from MongoDB without any cron jobs or manual cleanup. A dedicated `authSystemUserMiddleware` extends this pattern with a privilege check — it selects the hidden `systemUser` field (marked `select: false` on the schema) and gates fund-seeding routes exclusively to internal system accounts.
+
+### 4. 📧 OAuth2-Authenticated Transactional Email Notifications via Nodemailer
+
+Post-transaction email notifications are sent using **Nodemailer with Gmail OAuth2** (not basic auth), meaning no stored passwords — authentication uses a `clientId`, `clientSecret`, and `refreshToken` flow that auto-rotates credentials. Three notification types are implemented — registration welcome, transaction success, and transaction failure — each with both plain-text and HTML bodies. Crucially, emails are dispatched **after** `session.commitTransaction()` succeeds, ensuring notifications are only sent for transactions that are durably committed to the database, never for rolled-back or failed sessions.
